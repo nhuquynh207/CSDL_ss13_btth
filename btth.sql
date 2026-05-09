@@ -1,122 +1,61 @@
+/* 
 
--- PHẦN A: PHÂN TÍCH & THIẾT KẾ
+PHẦN A: PHÂN TÍCH KIẾN TRÚC TRIGGER
+- Sự kiện: BEFORE INSERT trên bảng Service_Usages.
+- Biến cục bộ (DECLARE):
+  + v_service_price: Lưu đơn giá lấy từ bảng Services.
+  + v_wallet_balance: Lưu số dư hiện tại của bệnh nhân.
+  + v_wallet_status: Lưu trạng thái (Active/Inactive) của ví.
 
--- 1. PHÂN TÍCH INPUT / OUTPUT
--- INPUT:
--- p_patient_id 
--- p_medicine_id  
--- p_quantity     
--- p_discount_code
-
--- OUTPUT:
--- p_message    
-
--- Sử dụng OUT parameter cho p_message
--- Vì:Procedure cần trả kết quả xử lý ra ngoài cho Backend / Frontend hiển thị.
-
-
--- 2. THIẾT KẾ LUỒNG XỬ LÝ
--- B1: Nhận dữ liệu đầu vào
---
--- B2: Kiểm tra tồn kho thuốc
---      -> Nếu không đủ:
---             Báo lỗi
---             Dừng xử lý
---
--- B3: Lấy đơn giá thuốc
---
--- B4: Tính thành tiền
---
--- B5: Kiểm tra mã giảm giá
---      -> NV-RIKKEI => giảm 50%
---      -> Mã khác hoặc NULL => giữ nguyên giá
--- B6: Trừ tồn kho thuốc
--- B7: Cộng tiền vào công nợ bệnh nhân
--- B8: Trả thông báo thành công
+*/
 
 -- PHẦN B: TRIỂN KHAI CODE
 
-DROP TABLE Medicines;
-DROP TABLE Patient_Invoices;
-
-
-CREATE TABLE Medicines (
-    medicine_id INT PRIMARY KEY,
-    name VARCHAR(100),
-    price DECIMAL(18,2),
-    stock INT
-);
-
-CREATE TABLE Patient_Invoices (
-    patient_id INT PRIMARY KEY,
-    total_due DECIMAL(18,2)
-);
-
-INSERT INTO Medicines VALUES
-(1, 'Panadol Extra', 5000, 100),
-(2, 'Amoxicillin 500mg', 15000, 5);
-
-INSERT INTO Patient_Invoices VALUES
-(1, 0),
-(2, 100000);
-
-DROP PROCEDURE ProcessPrescription;
-
 DELIMITER //
 
-CREATE PROCEDURE ProcessPrescription(
-    IN p_patient_id INT,
-    IN p_medicine_id INT,
-    IN p_quantity INT,
-    IN p_discount_code VARCHAR(50),
-    OUT p_message VARCHAR(200)
-)
+CREATE TRIGGER AutoDeductWallet
+BEFORE INSERT ON Service_Usages
+FOR EACH ROW
 BEGIN
+    DECLARE v_service_price DECIMAL(18,2);
+    DECLARE v_wallet_balance DECIMAL(18,2);
+    DECLARE v_wallet_status VARCHAR(20);
 
-    DECLARE v_price DECIMAL(18,2);
-    DECLARE v_stock INT;
-    DECLARE v_total DECIMAL(18,2);
-    DECLARE v_final_amount DECIMAL(18,2);
+    SELECT price INTO v_service_price 
+    FROM Services 
+    WHERE service_id = NEW.service_id;
 
-    SELECT price, stock
-    INTO v_price, v_stock
-    FROM Medicines
-    WHERE medicine_id = p_medicine_id;
-    IF p_quantity > v_stock THEN
+    SELECT balance, status INTO v_wallet_balance, v_wallet_status
+    FROM Wallets
+    WHERE patient_id = NEW.patient_id;
 
-        SET p_message = 'Thất bại: Kho không đủ thuốc';
+    IF v_wallet_status = 'Inactive' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Thất bại: Ví trả trước đang bị khóa';
+
+    ELSEIF v_wallet_balance < v_service_price THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Thất bại: Số dư ví không đủ để thanh toán';
 
     ELSE
-        SET v_total = p_quantity * v_price;
 
-        IF p_discount_code = 'NV-RIKKEI' THEN
+        SET NEW.actual_price = v_service_price;
 
-            SET v_final_amount = v_total * 0.5;
-
-        ELSE
-            SET v_final_amount = v_total;
-
-        END IF;
-        UPDATE Medicines
-        SET stock = stock - p_quantity
-        WHERE medicine_id = p_medicine_id;
-        UPDATE Patient_Invoices
-        SET total_due = total_due + v_final_amount
-        WHERE patient_id = p_patient_id;
-
-        SET p_message = 'Thành công: Đã xử lý đơn thuốc';
-
+        UPDATE Wallets 
+        SET balance = balance - v_service_price
+        WHERE patient_id = NEW.patient_id;
     END IF;
-
 END //
 
 DELIMITER ;
 
--- KIỂM THỬ
-CALL ProcessPrescription(1,1,2,NULL,@msg);
-SELECT @msg;
+-- KIỂM THỬ (TEST CASES)
 
-CALL ProcessPrescription(1,1,4,'NV-RIKEI',@msg);
-SELECT @msg;
-CALL ProcessPrescription(1,2,10,NULL,@msg);
-SELECT @msg;
+INSERT INTO Service_Usages (patient_id, service_id) VALUES (1, 1);
+SELECT * FROM Wallets WHERE patient_id = 1;
+
+INSERT INTO Service_Usages (patient_id, service_id) VALUES (3, 3);
+
+INSERT INTO Service_Usages (patient_id, service_id) VALUES (2, 1);
+
+SELECT * FROM Service_Usages;
